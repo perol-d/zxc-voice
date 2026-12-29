@@ -22,7 +22,7 @@ DEFAULT_ENDPOINTS: List[Tuple[str, str]] = [
     ("magpie", "http://127.0.0.1:3425"),
 ]
 
-SKIP_MODEL_TOKENS = ("embed", "bge-", "rerank", "whisper", "tts")
+SKIP_MODEL_TOKENS = ("embed", "bge-", "rerank", "whisper", "tts", ":cloud")
 
 
 def _get_json(url: str, timeout: float = 2.0) -> Optional[Dict[str, Any]]:
@@ -161,7 +161,7 @@ def run_live_test(
         "voiced": {"ok": ok_voiced, "text": voiced_text, "elapsed_s": round(voiced_s, 2)},
     }
     if not ok_voiced:
-        result["error"] = voiced_text
+        result["error"] = f"{label} ({model}): {voiced_text}"
     if ab:
         ok_raw, raw_text, raw_s = call_chat_completion(
             base_url, model, "You are a helpful AI assistant. Answer in Russian.", prompt, timeout=timeout

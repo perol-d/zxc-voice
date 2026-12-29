@@ -246,8 +246,9 @@ class TestSandboxIntegration(unittest.TestCase):
                 os.environ.update(old_env)
 
     def test_live_test_model_picker_and_offline_error(self) -> None:
-        picked = _pick_model({"data": [{"id": "bge-m3:latest"}, {"id": "qwen4-unbound"}]})
+        picked = _pick_model({"data": [{"id": "bge-m3:latest"}, {"id": "minimax-m3.1-flash:cloud"}, {"id": "qwen4-unbound"}]})
         self.assertEqual(picked, "qwen4-unbound")
+        self.assertIsNone(_pick_model({"data": [{"id": "minimax-m3.1-flash:cloud"}]}))
         old_env = os.environ.copy()
         try:
             os.environ["ZXC_VOICE_TEST_URL"] = "http://127.0.0.1:1"

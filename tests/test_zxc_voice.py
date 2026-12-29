@@ -203,7 +203,7 @@ class TestSandboxIntegration(unittest.TestCase):
             text = buf.decode("utf-8", errors="replace")
             self.assertEqual(proc.returncode, 0, text)
             self.assertIn("EQUALIZER", text)
-            self.assertIn("[#.", text)  # clean ASCII slider bar rendered!
+            self.assertRegex(text, r"\[#+\.+\]")  # clean ASCII slider bar rendered!
             self.assertNotIn("\ufffd", text)  # zero replacement diamonds!
 
 

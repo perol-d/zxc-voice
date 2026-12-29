@@ -1,4 +1,4 @@
-"""Safe multi-agent rule injector with symlink checks, SHA conflict guard, diffs, and rollback."""
+"""Safe multi-agent rule injector with symlink checks, SHA conflict guard, diffs, and rollback stack."""
 
 import datetime as dt
 import difflib
@@ -17,6 +17,8 @@ HEADER_PATTERN = re.compile(
     r"## (Communication Style & Telemetry|Стиль общения и телеметрия|Voice & Telemetry).*?(?=\n## |\Z)",
     re.DOTALL,
 )
+MAX_BACKUP_BATCHES = 10
+MAX_BACKUP_FILES = 40
 
 
 def get_agent_targets(home: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
@@ -32,10 +34,7 @@ def get_agent_targets(home: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
     }
 
 
-TARGET_ALIASES = {
-    "antigravity": "gemini",
-    "grok": "warp",
-}
+TARGET_ALIASES = {"antigravity": "gemini", "grok": "warp"}
 
 
 def sha256_text(text: str) -> str:
@@ -43,7 +42,6 @@ def sha256_text(text: str) -> str:
 
 
 def resolve_safe_target(fpath: Path, home: Optional[Path] = None) -> Tuple[Optional[Path], Optional[str]]:
-    """Resolve symlinks and reject targets outside HOME."""
     base = (home or get_home()).resolve()
     if not fpath.exists() and not fpath.is_symlink():
         return None, "missing"
@@ -58,6 +56,16 @@ def resolve_safe_target(fpath: Path, home: Optional[Path] = None) -> Tuple[Optio
     return resolved, None
 
 
+def detect_target_statuses() -> List[Tuple[str, bool]]:
+    """Return (target_key, exists_safely) for compact TUI status strip."""
+    home = get_home()
+    out: List[Tuple[str, bool]] = []
+    for key, spec in get_agent_targets(home).items():
+        resolved, err = resolve_safe_target(spec["path"], home)
+        out.append((key, resolved is not None and err is None))
+    return out
+
+
 def _backup_file(resolved_path: Path, home: Optional[Path] = None) -> Path:
     base = (home or get_home()).resolve()
     bdir = get_backup_dir()
@@ -66,7 +74,17 @@ def _backup_file(resolved_path: Path, home: Optional[Path] = None) -> Path:
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     bak_path = bdir / f"{safe_name}.{stamp}.bak"
     shutil.copy2(resolved_path, bak_path)
+    _prune_backups(bdir)
     return bak_path
+
+
+def _prune_backups(bdir: Path) -> None:
+    try:
+        files = sorted(bdir.glob("*.bak"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in files[MAX_BACKUP_FILES:]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _extract_block(content: str) -> Optional[str]:
@@ -75,7 +93,6 @@ def _extract_block(content: str) -> Optional[str]:
 
 
 def replace_managed_block(content: str, block: str) -> str:
-    """Safely insert or replace the zxc.V0ice block (immune to backslash escapes)."""
     if TAG_PATTERN.search(content):
         return TAG_PATTERN.sub(lambda _: block, content, count=1)
     if HEADER_PATTERN.search(content):
@@ -102,9 +119,8 @@ def inject_all(
     dry_run: bool = False,
     show_diff: bool = False,
     force: bool = False,
-    version: str = "3.0.0",
-) -> Dict[str, Any]:
-    """Inject compiled block into selected agent targets with SHA conflict detection."""
+    version: str = "3.1.0",
+) -> Dict[str, List[Dict[str, str]]]:
     home = get_home()
     targets = get_agent_targets(home)
     raw = (target or "all").lower().strip()
@@ -124,15 +140,11 @@ def inject_all(
 
     state = load_state()
     file_ledger: Dict[str, str] = state.setdefault("files", {})
+    history: List[Dict[str, str]] = state.setdefault("backup_history", [])
     backup_batch: Dict[str, str] = {}
 
     report: Dict[str, List[Dict[str, str]]] = {
-        "updated": [],
-        "unchanged": [],
-        "dry_run": [],
-        "conflict": [],
-        "skip": [],
-        "fail": [],
+        "updated": [], "unchanged": [], "dry_run": [], "conflict": [], "skip": [], "fail": [],
     }
     seen: set = set()
 
@@ -159,7 +171,6 @@ def inject_all(
 
         new_content = replace_managed_block(content, block)
         if new_content == content:
-            # Record managed block hash if untracked yet
             if str(resolved) not in file_ledger:
                 file_ledger[str(resolved)] = sha256_text(block)
             report["unchanged"].append({"key": key, "path": str(resolved), "detail": "up to date", "channel": channel})
@@ -170,11 +181,9 @@ def inject_all(
         if existing_block and expected_sha and sha256_text(existing_block) != expected_sha and not force:
             diff = unified_diff_text(content, new_content, resolved) if show_diff else ""
             report["conflict"].append({
-                "key": key,
-                "path": str(resolved),
+                "key": key, "path": str(resolved),
                 "detail": "managed block edited externally (use --force to overwrite)",
-                "channel": channel,
-                "diff": diff,
+                "channel": channel, "diff": diff,
             })
             continue
 
@@ -192,45 +201,43 @@ def inject_all(
             file_ledger[str(resolved)] = sha256_text(block)
             backup_batch[str(resolved)] = str(bak_path)
             report["updated"].append({
-                "key": key,
-                "path": str(resolved),
-                "detail": bak_path.name,
-                "channel": channel,
-                "diff": diff,
+                "key": key, "path": str(resolved), "detail": bak_path.name,
+                "channel": channel, "diff": diff,
             })
         except OSError as exc:
             report["fail"].append({"key": key, "path": str(resolved), "detail": f"write error: {exc}", "channel": channel})
 
     if not dry_run:
         if backup_batch:
-            state["last_backup_batch"] = backup_batch
+            history.append(backup_batch)
+            state["backup_history"] = history[-MAX_BACKUP_BATCHES:]
         save_state(state)
 
     return report
 
 
 def rollback_last() -> Dict[str, List[Dict[str, str]]]:
-    """Restore byte-exact backups from the most recent inject batch."""
     home = get_home()
     state = load_state()
-    batch: Dict[str, str] = state.get("last_backup_batch", {})
+    history: List[Dict[str, str]] = state.get("backup_history", [])
     report: Dict[str, List[Dict[str, str]]] = {"restored": [], "fail": []}
-    if not batch:
+    if not history:
         return report
 
+    batch = history[-1]
     for target_str, bak_str in batch.items():
-        target = Path(target_str)
-        bak = Path(bak_str)
-        resolved, err = resolve_safe_target(target, home)
+        resolved, err = resolve_safe_target(Path(target_str), home)
         if err or resolved is None:
             report["fail"].append({"path": target_str, "detail": err or "invalid target"})
             continue
+        bak = Path(bak_str)
         if not bak.is_file():
             report["fail"].append({"path": target_str, "detail": f"backup missing: {bak}"})
             continue
         try:
-            atomic_write_text(resolved, bak.read_text(encoding="utf-8"))
-            restored_block = _extract_block(resolved.read_text(encoding="utf-8"))
+            restored_text = bak.read_text(encoding="utf-8")
+            atomic_write_text(resolved, restored_text)
+            restored_block = _extract_block(restored_text)
             if restored_block:
                 state.setdefault("files", {})[str(resolved)] = sha256_text(restored_block)
             else:
@@ -240,6 +247,7 @@ def rollback_last() -> Dict[str, List[Dict[str, str]]]:
             report["fail"].append({"path": target_str, "detail": str(exc)})
 
     if not report["fail"]:
-        state["last_backup_batch"] = {}
+        history.pop()
+        state["backup_history"] = history
     save_state(state)
     return report

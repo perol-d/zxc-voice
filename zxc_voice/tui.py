@@ -1,18 +1,40 @@
-"""Pure-stdlib curses equalizer TUI for zxc.V0ice v3 (0-100 axes)."""
+"""Pure-stdlib curses equalizer TUI for zxc.V0ice v3.1 (0-100 axes, safe ASCII bars)."""
 
 import curses
+import locale
+import os
 import sys
-from typing import Any, Dict, List
+import textwrap
+from typing import Any, Dict, List, Tuple
 
-from .axes import AXIS_KEYS, AXIS_SPECS, PRESETS, compile_markdown_block, detect_matching_preset, render_preview_sample
+from .axes import (
+    AXIS_KEYS,
+    AXIS_SPECS,
+    GENERIC_SLOP_SAMPLE,
+    PRESETS,
+    SCENARIOS,
+    axis_rule,
+    band,
+    compile_markdown_block,
+    detect_matching_preset,
+    render_preview_sample,
+)
 from .config import save_config
-from .injector import inject_all
+from .injector import detect_target_statuses, inject_all
+
+DISCLOSURE_MODES: Tuple[str, ...] = ("on-demand", "always", "off")
 
 
-def _bar(value: int, width: int = 24) -> str:
-    filled = int(round((value / 100.0) * width))
-    filled = max(0, min(width, filled))
-    return "█" * filled + "░" * (width - filled)
+def _glyphs() -> Tuple[str, str, str, str]:
+    """Return (fill, empty, hline, pointer). Pure ASCII by default avoids BSD ncurses diamond glitches."""
+    if os.environ.get("ZXC_VOICE_GLYPHS", "").lower() == "unicode":
+        return ("█", "░", "─", "▸")
+    return ("#", ".", "-", ">")
+
+
+def _bar(value: int, fill: str, empty: str, width: int = 24) -> str:
+    filled = max(0, min(width, int(round((value / 100.0) * width))))
+    return fill * filled + empty * (width - filled)
 
 
 def _safe_add(win: Any, y: int, x: int, text: str, attr: int = 0) -> None:
@@ -26,14 +48,19 @@ def _safe_add(win: Any, y: int, x: int, text: str, attr: int = 0) -> None:
         pass
 
 
+def _wrap_lines(text: str, width: int) -> List[str]:
+    out: List[str] = []
+    w = max(20, width)
+    for raw in text.splitlines():
+        if not raw.strip():
+            out.append("")
+            continue
+        out.extend(textwrap.wrap(raw, width=w, replace_whitespace=False) or [""])
+    return out
+
+
 def _init_colors() -> Dict[str, int]:
-    pairs = {
-        "crimson": 0,
-        "ok": 0,
-        "amber": 0,
-        "muted": 0,
-        "text": 0,
-    }
+    pairs = {"crimson": 0, "ok": 0, "amber": 0, "muted": 0, "text": 0}
     if not curses.has_colors():
         return pairs
     curses.start_color()
@@ -54,71 +81,134 @@ def _tui_loop(stdscr: Any, cfg: Dict[str, Any], version: str) -> str:
     curses.curs_set(0)
     stdscr.keypad(True)
     colors = _init_colors()
+    fill_ch, empty_ch, hline_ch, ptr_ch = _glyphs()
 
+    saved_axes: Dict[str, int] = dict(cfg["axes"])
     axes: Dict[str, int] = dict(cfg["axes"])
-    preset_names: List[str] = list(PRESETS.keys())
+    ui_lang = str(cfg.get("ui_lang", "en"))
+    disclosure = str(cfg.get("disclosure", "on-demand"))
+    saved_ui_lang = ui_lang
+    saved_disclosure = disclosure
+
+    preset_names = list(PRESETS.keys())
     selected = 0
-    show_compiled = False
+    scenario_idx = 0  # "all" by default so screen fills with live comparisons
+    view_mode = "sample"  # "sample" | "compiled" | "diff" | "slop"
+    target_statuses = detect_target_statuses()
     status_msg = "READY — adjust sliders, Enter to save & inject"
     status_attr = colors["muted"]
 
     while True:
         stdscr.erase()
         max_y, max_x = stdscr.getmaxyx()
+        inner_w = max(24, min(92, max_x - 4))
         preset_label = detect_matching_preset(axes).upper()
+        is_dirty = axes != saved_axes or ui_lang != saved_ui_lang or disclosure != saved_disclosure
+        dirty_tag = " [MODIFIED *]" if is_dirty else ""
 
-        header = f"zxc.V0ice v{version} // EQUALIZER  [{preset_label}]  user:{cfg.get('user', 'User')}"
+        header = f"zxc.V0ice v{version} // EQUALIZER  [{preset_label}]{dirty_tag}  user:{cfg.get('user', 'User')}  ui:{ui_lang.upper()}  badges:{disclosure}"
         _safe_add(stdscr, 0, 1, header, colors["crimson"])
-        _safe_add(stdscr, 1, 1, "─" * max(10, min(78, max_x - 3)), colors["muted"])
+        _safe_add(stdscr, 1, 1, hline_ch * inner_w, colors["muted"])
 
-        y = 3
+        # Sliders block
+        y = 2
         for idx, spec in enumerate(AXIS_SPECS):
             key = spec["key"]
             val = axes[key]
             is_sel = idx == selected
-            pointer = "▸" if is_sel else " "
-            label = f"{pointer} {spec['label']:<10s}"
-            bar = _bar(val, width=24)
-            range_hint = f"{spec['low']} <-> {spec['high']}"
+            pointer = ptr_ch if is_sel else " "
+            b_tag = band(val).upper()
             row_attr = colors["crimson"] if is_sel else colors["text"]
-            _safe_add(stdscr, y, 1, label, row_attr)
-            _safe_add(stdscr, y, 14, f"[{bar}]", colors["ok"] if is_sel else colors["muted"])
-            _safe_add(stdscr, y, 41, f"{val:3d}", row_attr)
-            _safe_add(stdscr, y, 46, range_hint, colors["muted"])
+            bar_attr = colors["ok"] if is_sel else colors["muted"]
+            _safe_add(stdscr, y, 1, f"{pointer} {spec['label']:<10s}", row_attr)
+            _safe_add(stdscr, y, 14, f"[{_bar(val, fill_ch, empty_ch)}]", bar_attr)
+            _safe_add(stdscr, y, 41, f"{val:3d} [{b_tag:<4s}]", row_attr)
+            _safe_add(stdscr, y, 53, f"{spec['low']} <-> {spec['high']}", colors["muted"])
             y += 1
 
+        # Active axis live rule readout
+        cur_spec = AXIS_SPECS[selected]
+        cur_key = cur_spec["key"]
         y += 1
-        _safe_add(stdscr, y, 1, "─" * max(10, min(78, max_x - 3)), colors["muted"])
+        _safe_add(stdscr, y, 1, f"RULE ({cur_key.upper()}={axes[cur_key]}):", colors["amber"])
+        y += 1
+        for line in _wrap_lines(axis_rule(cur_key, axes[cur_key]), inner_w - 2)[:2]:
+            _safe_add(stdscr, y, 3, line, colors["text"])
+            y += 1
+
+        _safe_add(stdscr, y, 1, hline_ch * inner_w, colors["muted"])
         y += 1
 
-        if show_compiled:
-            _safe_add(stdscr, y, 1, "COMPILED RULE PREVIEW (press v for sample reply):", colors["amber"])
+        # Preview / Compiled / Diff / Slop area
+        footer_y = max(y + 2, max_y - 4)
+        body_limit = footer_y - 1
+
+        if view_mode == "compiled":
+            _safe_add(stdscr, y, 1, "COMPILED RULE BLOCK  (press [V] for sample)", colors["amber"])
             y += 1
-            compiled = compile_markdown_block(
-                axes,
-                owner=cfg.get("user", "User"),
-                ui_lang=cfg.get("ui_lang", "en"),
-                version=version,
-                disclosure=cfg.get("disclosure", "on-demand"),
-                layer_b_english=bool(cfg.get("layer_b_english", True)),
+            text = compile_markdown_block(
+                axes, owner=str(cfg.get("user", "User")), ui_lang=ui_lang,
+                version=version, disclosure=disclosure, layer_b_english=bool(cfg.get("layer_b_english", True)),
             )
-            for line in compiled.splitlines():
-                if y >= max_y - 3:
+            for line in _wrap_lines(text, inner_w - 2):
+                if y >= body_limit:
                     break
                 _safe_add(stdscr, y, 2, line, colors["text"])
                 y += 1
-        else:
-            _safe_add(stdscr, y, 1, "LIVE REPLY SAMPLE (press v for compiled rule):", colors["amber"])
+        elif view_mode == "diff":
+            _safe_add(stdscr, y, 1, "DRY-RUN DIFF PREVIEW  (press [V] for sample)", colors["amber"])
             y += 1
-            sample = render_preview_sample(axes)
-            for line in sample.splitlines():
-                if y >= max_y - 3:
+            preview_cfg = {**cfg, "axes": dict(axes), "ui_lang": ui_lang, "disclosure": disclosure}
+            rep = inject_all(preview_cfg, target="all", dry_run=True, show_diff=True, version=version)
+            diff_lines: List[str] = []
+            for item in rep["dry_run"] + rep["conflict"]:
+                diff_lines.append(f"== {item['key']} ({item['detail']}) ==")
+                diff_lines.extend(item.get("diff", "").splitlines()[:10])
+            if not diff_lines:
+                diff_lines = ["No changes — all detected agent configs already match."]
+            for line in diff_lines:
+                if y >= body_limit:
                     break
-                _safe_add(stdscr, y, 2, line, colors["text"])
+                attr = colors["ok"] if line.startswith("+") and not line.startswith("+++") else (
+                    colors["crimson"] if line.startswith("-") and not line.startswith("---") else colors["muted"]
+                )
+                _safe_add(stdscr, y, 2, line, attr)
+                y += 1
+        elif view_mode == "slop":
+            _safe_add(stdscr, y, 1, "CONTRAST: GENERIC LLM SLOP  vs  YOUR VOICE", colors["amber"])
+            y += 1
+            _safe_add(stdscr, y, 2, "BANNED SLOP:", colors["crimson"])
+            y += 1
+            for line in _wrap_lines(GENERIC_SLOP_SAMPLE, inner_w - 4):
+                if y >= body_limit:
+                    break
+                _safe_add(stdscr, y, 4, line, colors["muted"])
+                y += 1
+            y += 1
+            if y < body_limit:
+                _safe_add(stdscr, y, 2, "YOUR VOICE:", colors["ok"])
+                y += 1
+                for line in _wrap_lines(render_preview_sample(axes, "bugfix", ui_lang), inner_w - 4):
+                    if y >= body_limit:
+                        break
+                    _safe_add(stdscr, y, 4, line, colors["text"])
+                    y += 1
+        else:
+            scen = SCENARIOS[scenario_idx]
+            _safe_add(stdscr, y, 1, f"LIVE REPLY SAMPLES  [scenario: {scen.upper()}]  ([T] cycle, [G] vs slop)", colors["amber"])
+            y += 1
+            for line in _wrap_lines(render_preview_sample(axes, scen, ui_lang), inner_w - 2):
+                if y >= body_limit:
+                    break
+                attr = colors["ok"] if line.startswith("[") else colors["text"]
+                _safe_add(stdscr, y, 2, line, attr)
                 y += 1
 
-        controls = "[↑/↓] AXIS  [←/→] ±5  [+/-] ±10  [P] PRESET  [V] VIEW  [W] SAVE  [ENTER] APPLY  [Q] QUIT"
-        _safe_add(stdscr, max_y - 2, 1, controls, colors["muted"])
+        # Target status + wrapped keybar (fits 80 cols cleanly)
+        t_strip = " ".join(f"{k}:{'OK' if ok else '-'}" for k, ok in target_statuses)
+        _safe_add(stdscr, max_y - 4, 1, f"TARGETS  {t_strip}", colors["muted"])
+        _safe_add(stdscr, max_y - 3, 1, "[Up/Dn] Axis  [Lt/Rt] ±5  [+/-] ±10  [P] Preset  [T] Sample  [V] Rule", colors["muted"])
+        _safe_add(stdscr, max_y - 2, 1, "[G] vsSlop  [U] UI  [C] Badges  [D] Diff  [W] Save  [Enter] Apply  [Q] Quit", colors["muted"])
         _safe_add(stdscr, max_y - 1, 1, status_msg, status_attr)
         stdscr.refresh()
 
@@ -132,56 +222,64 @@ def _tui_loop(stdscr: Any, cfg: Dict[str, Any], version: str) -> str:
         elif ch in (curses.KEY_LEFT, ord("h"), ord("H")):
             k = AXIS_KEYS[selected]
             axes[k] = max(0, axes[k] - 5)
-            status_msg = f"{k.upper()} -> {axes[k]}"
-            status_attr = colors["text"]
+            status_msg, status_attr = f"{k.upper()} -> {axes[k]} [{band(axes[k]).upper()}]", colors["text"]
         elif ch in (curses.KEY_RIGHT, ord("l"), ord("L")):
             k = AXIS_KEYS[selected]
             axes[k] = min(100, axes[k] + 5)
-            status_msg = f"{k.upper()} -> {axes[k]}"
-            status_attr = colors["text"]
+            status_msg, status_attr = f"{k.upper()} -> {axes[k]} [{band(axes[k]).upper()}]", colors["text"]
+        elif ch in (ord("u"), ord("U")):
+            ui_lang = "ru" if ui_lang == "en" else "en"
+            status_msg, status_attr = f"UI_LANG -> {ui_lang.upper()}", colors["amber"]
         elif ch in (ord("-"), ord("[")):
             k = AXIS_KEYS[selected]
             axes[k] = max(0, axes[k] - 10)
-            status_msg = f"{k.upper()} -> {axes[k]}"
-            status_attr = colors["text"]
+            status_msg, status_attr = f"{k.upper()} -> {axes[k]} [{band(axes[k]).upper()}]", colors["text"]
         elif ch in (ord("+"), ord("="), ord("]")):
             k = AXIS_KEYS[selected]
             axes[k] = min(100, axes[k] + 10)
-            status_msg = f"{k.upper()} -> {axes[k]}"
-            status_attr = colors["text"]
+            status_msg, status_attr = f"{k.upper()} -> {axes[k]} [{band(axes[k]).upper()}]", colors["text"]
         elif ch in (ord("p"), ord("P")):
             cur = detect_matching_preset(axes)
             nxt_idx = (preset_names.index(cur) + 1) % len(preset_names) if cur in preset_names else 0
             nxt = preset_names[nxt_idx]
             axes = dict(PRESETS[nxt]["axes"])  # type: ignore[arg-type]
-            status_msg = f"PRESET -> {nxt.upper()}: {PRESETS[nxt]['desc']}"
-            status_attr = colors["amber"]
+            status_msg, status_attr = f"PRESET -> {nxt.upper()}: {PRESETS[nxt]['desc']}", colors["amber"]
+        elif ch in (ord("t"), ord("T"), 9):
+            scenario_idx = (scenario_idx + 1) % len(SCENARIOS)
+            view_mode = "sample"
+            status_msg, status_attr = f"SCENARIO -> {SCENARIOS[scenario_idx].upper()}", colors["amber"]
         elif ch in (ord("v"), ord("V")):
-            show_compiled = not show_compiled
+            view_mode = "compiled" if view_mode != "compiled" else "sample"
+        elif ch in (ord("d"), ord("D")):
+            view_mode = "diff" if view_mode != "diff" else "sample"
+        elif ch in (ord("g"), ord("G")):
+            view_mode = "slop" if view_mode != "slop" else "sample"
+        elif ch in (ord("c"), ord("C")):
+            disclosure = DISCLOSURE_MODES[(DISCLOSURE_MODES.index(disclosure) + 1) % len(DISCLOSURE_MODES)] if disclosure in DISCLOSURE_MODES else "on-demand"
+            status_msg, status_attr = f"DISCLOSURE -> {disclosure.upper()}", colors["amber"]
         elif ch in (ord("w"), ord("W")):
-            cfg["axes"] = dict(axes)
-            cfg["preset"] = detect_matching_preset(axes)
+            cfg.update({"axes": dict(axes), "preset": detect_matching_preset(axes), "ui_lang": ui_lang, "disclosure": disclosure})
             save_config(cfg)
-            status_msg = f"[ OK ] SAVED ({cfg['preset'].upper()})"
-            status_attr = colors["ok"]
+            saved_axes, saved_ui_lang, saved_disclosure = dict(axes), ui_lang, disclosure
+            status_msg, status_attr = f"[ OK ] SAVED ({cfg['preset'].upper()})", colors["ok"]
         elif ch in (curses.KEY_ENTER, 10, 13, ord("s"), ord("S")):
-            cfg["axes"] = dict(axes)
-            cfg["preset"] = detect_matching_preset(axes)
+            cfg.update({"axes": dict(axes), "preset": detect_matching_preset(axes), "ui_lang": ui_lang, "disclosure": disclosure})
             save_config(cfg)
+            saved_axes, saved_ui_lang, saved_disclosure = dict(axes), ui_lang, disclosure
             rep = inject_all(cfg, target="all", version=version)
-            n_upd = len(rep["updated"])
-            n_unc = len(rep["unchanged"])
-            n_conf = len(rep["conflict"])
-            n_fail = len(rep["fail"])
+            n_upd, n_unc, n_conf, n_fail = len(rep["updated"]), len(rep["unchanged"]), len(rep["conflict"]), len(rep["fail"])
             if n_conf or n_fail:
-                status_msg = f"[WARN] saved; updated={n_upd} conflict={n_conf} fail={n_fail} (run inject --diff)"
-                status_attr = colors["amber"]
+                status_msg, status_attr = f"[WARN] saved; upd={n_upd} conflict={n_conf} fail={n_fail} (press D)", colors["amber"]
             else:
-                status_msg = f"[ OK ] applied ({cfg['preset'].upper()}): updated={n_upd} unchanged={n_unc}"
-                status_attr = colors["ok"]
+                status_msg, status_attr = f"[ OK ] applied ({cfg['preset'].upper()}): updated={n_upd} unchanged={n_unc}", colors["ok"]
+            target_statuses = detect_target_statuses()
 
 
 def run_tui(cfg: Dict[str, Any], version: str) -> int:
+    try:
+        locale.setlocale(locale.LC_ALL, "")
+    except locale.Error:
+        pass
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         sys.stderr.write("[FAIL] TUI requires an interactive TTY. Use 'zxc.V0ice status' or 'axis <name> <0-100>'.\n")
         return 1

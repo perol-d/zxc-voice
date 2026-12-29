@@ -10,6 +10,7 @@ from .axes import (
     AXIS_KEYS,
     AXIS_SPECS,
     PRESETS,
+    SCENARIOS,
     clamp_axis,
     compile_system_prompt,
     detect_matching_preset,
@@ -42,7 +43,9 @@ def _palette() -> Dict[str, str]:
 
 def _bar(val: int, width: int = 20) -> str:
     filled = max(0, min(width, int(round((val / 100.0) * width))))
-    return "█" * filled + "░" * (width - filled)
+    if os.environ.get("ZXC_VOICE_GLYPHS", "").lower() == "unicode":
+        return "█" * filled + "░" * (width - filled)
+    return "#" * filled + "." * (width - filled)
 
 
 def render_status(cfg: Dict[str, object]) -> None:
@@ -85,7 +88,10 @@ Usage:
   zxc.V0ice axis <name> <0-100>   Set one style axis ({', '.join(AXIS_KEYS)})
   zxc.V0ice user <name>           Set owner name used in UI-path/target rules
   zxc.V0ice ui-lang <en|ru>       Set UI-path language on owner's devices
-  zxc.V0ice preview [preset]      Print sample reply for current/chosen preset
+  zxc.V0ice preview [preset] [--scenario all|bugfix|decision|explain|ui_path]
+                                  Print sample reply(ies) for current/chosen preset
+  zxc.V0ice disclosure <on-demand|always|off>
+                                  Configure Line 1 [CONSULT]/[SKILL] badges
   zxc.V0ice prompt [preset]       Print compiled directive to stdout
   zxc.V0ice clip [preset]         Copy compiled directive to clipboard
   zxc.V0ice inject [target] [-n] [--diff] [--force]
@@ -187,20 +193,39 @@ def dispatch(args: List[str]) -> int:
         print(f"{c['ok']}[ OK ] UI_LANG -> {cfg['ui_lang']}{c['reset']}")
         return 0
 
+    if sub == "disclosure":
+        if len(args) < 2 or args[1].lower().strip() not in ("on-demand", "always", "off"):
+            print(f"{c['red']}[FAIL] Usage: zxc.V0ice disclosure <on-demand|always|off>{c['reset']}")
+            return 1
+        cfg = load_config()
+        cfg["disclosure"] = args[1].lower().strip()
+        save_config(cfg)
+        print(f"{c['ok']}[ OK ] DISCLOSURE -> {cfg['disclosure']}{c['reset']}")
+        return 0
+
     if sub == "preview":
+        rest = args[1:]
+        scenario = "all"
+        if "--scenario" in rest:
+            sidx = rest.index("--scenario")
+            if sidx + 1 >= len(rest) or rest[sidx + 1] not in SCENARIOS:
+                print(f"{c['red']}[FAIL] Invalid scenario. Valid: {', '.join(SCENARIOS)}{c['reset']}")
+                return 1
+            scenario = rest[sidx + 1]
+            rest = rest[:sidx] + rest[sidx + 2:]
         arg = None
-        if len(args) > 1:
-            if not args[1].strip():
+        if rest:
+            if not rest[0].strip():
                 print(f"{c['red']}[FAIL] Empty preset argument.{c['reset']}")
                 return 1
-            arg = args[1]
+            arg = rest[0]
         cfg = load_config()
         try:
             axes = _resolve_axes_for_mode(cfg, arg)
         except ValueError as exc:
             print(f"{c['red']}[FAIL] {exc}{c['reset']}")
             return 1
-        print(render_preview_sample(axes))
+        print(render_preview_sample(axes, scenario=scenario, ui_lang=str(cfg.get("ui_lang", "en"))))
         return 0
 
     if sub in ("prompt", "raw", "dump"):

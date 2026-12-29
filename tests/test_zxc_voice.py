@@ -1,10 +1,16 @@
-"""Unit & integration tests for zxc.V0ice v3 (stdlib unittest)."""
+"""Unit, security, rollback-stack, and PTY TUI tests for zxc.V0ice v3.1."""
 
+import fcntl
 import json
 import os
+import pty
+import select
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
+import time
 import unittest
 from pathlib import Path
 
@@ -17,9 +23,8 @@ from zxc_voice.axes import (
     detect_matching_preset,
     render_preview_sample,
 )
-from zxc_voice.config import load_config, save_config
+from zxc_voice.config import atomic_write_text, load_config, save_config
 from zxc_voice.injector import inject_all, rollback_last
-
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -33,7 +38,7 @@ class TestAxes(unittest.TestCase):
             with self.assertRaises(ValueError):
                 clamp_axis(bad, "brevity")
 
-    def test_compile_handles_backslash_and_presets(self) -> None:
+    def test_compile_and_multi_scenario_previews(self) -> None:
         for name, spec in PRESETS.items():
             axes = spec["axes"]
             self.assertEqual(detect_matching_preset(axes), name)
@@ -43,7 +48,22 @@ class TestAxes(unittest.TestCase):
             prompt = compile_system_prompt(axes, owner="Marat", ui_lang="ru", version=VERSION)
             self.assertIn("TARGET: Marat", prompt)
             self.assertIn("Russian UI paths", prompt)
-            self.assertTrue(render_preview_sample(axes))
+            all_preview = render_preview_sample(axes, scenario="all", ui_lang="ru")
+            for tag in ("[BUGFIX]", "[DECISION]", "[EXPLAIN]", "[UI PATH]"):
+                self.assertIn(tag, all_preview)
+
+    def test_brevity_100_mixed_english_stays_russian(self) -> None:
+        axes = {**PRESETS["normal"]["axes"], "brevity": 100, "english": 50}  # type: ignore[dict-item]
+        sample = render_preview_sample(axes, scenario="bugfix")
+        self.assertIn("Починил", sample)
+
+    def test_autonomy_visibly_changes_decision_preview(self) -> None:
+        low_au = {**PRESETS["normal"]["axes"], "autonomy": 10}  # type: ignore[dict-item]
+        high_au = {**PRESETS["normal"]["axes"], "autonomy": 95}  # type: ignore[dict-item]
+        self.assertNotEqual(
+            render_preview_sample(low_au, scenario="decision"),
+            render_preview_sample(high_au, scenario="decision"),
+        )
 
 
 class TestSandboxIntegration(unittest.TestCase):
@@ -58,7 +78,7 @@ class TestSandboxIntegration(unittest.TestCase):
             "PYTHONPATH": str(REPO_ROOT),
         }
 
-    def test_inject_conflict_force_and_rollback(self) -> None:
+    def test_inject_conflict_force_and_rollback_stack(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             home = root / "home"
@@ -67,7 +87,6 @@ class TestSandboxIntegration(unittest.TestCase):
             original = "# Codex Rules\n\nKeep this untouched.\n"
             agents_md.write_text(original, encoding="utf-8")
 
-            # Save custom config under temp HOME
             old_env = os.environ.copy()
             try:
                 os.environ.update(self._env(home))
@@ -82,41 +101,40 @@ class TestSandboxIntegration(unittest.TestCase):
                 self.assertIn("+", dry["dry_run"][0]["diff"])
                 self.assertEqual(agents_md.read_text(encoding="utf-8"), original)
 
-                # Real inject writes block
-                rep = inject_all(cfg, target="codex", version=VERSION)
-                self.assertEqual(len(rep["updated"]), 1)
-                after = agents_md.read_text(encoding="utf-8")
-                self.assertIn("Keep this untouched.", after)
-                self.assertIn("Vasya's", after)
-
-                # External manual edit inside managed block triggers conflict
-                tampered = after.replace("Vasya's", "MANUAL_EDIT's")
+                # Inject #1
+                inject_all(cfg, target="codex", version=VERSION)
+                # Tamper triggers conflict
+                after1 = agents_md.read_text(encoding="utf-8")
+                tampered = after1.replace("Vasya's", "MANUAL_EDIT's")
                 agents_md.write_text(tampered, encoding="utf-8")
                 conf = inject_all(cfg, target="codex", version=VERSION)
                 self.assertEqual(len(conf["conflict"]), 1)
-                self.assertIn("MANUAL_EDIT's", agents_md.read_text(encoding="utf-8"))
 
-                # Force overwrites conflict
-                forced = inject_all(cfg, target="codex", force=True, version=VERSION)
-                self.assertEqual(len(forced["updated"]), 1)
-                self.assertIn("Vasya's", agents_md.read_text(encoding="utf-8"))
-
-                # Rollback restores exact pre-force state
-                rb = rollback_last()
-                self.assertEqual(len(rb["restored"]), 1)
+                # Inject #2 (force)
+                inject_all(cfg, target="codex", force=True, version=VERSION)
+                # Rollback #1 restores tampered, Rollback #2 restores original!
+                rb1 = rollback_last()
+                self.assertEqual(len(rb1["restored"]), 1)
                 self.assertIn("MANUAL_EDIT's", agents_md.read_text(encoding="utf-8"))
+                rb2 = rollback_last()
+                self.assertEqual(len(rb2["restored"]), 1)
+                self.assertEqual(agents_md.read_text(encoding="utf-8"), original)
             finally:
                 os.environ.clear()
                 os.environ.update(old_env)
 
-    def test_symlink_escape_rejected(self) -> None:
+    def test_symlink_escape_and_atomic_symlink_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             home = root / "home"
             (home / ".codex").mkdir(parents=True)
             outside = root / "outside.md"
             outside.write_text("DO_NOT_TOUCH", encoding="utf-8")
-            (home / ".codex" / "AGENTS.md").symlink_to(outside)
+            sym = home / ".codex" / "AGENTS.md"
+            sym.symlink_to(outside)
+
+            with self.assertRaises(RuntimeError):
+                atomic_write_text(sym, "BAD")
 
             old_env = os.environ.copy()
             try:
@@ -129,21 +147,64 @@ class TestSandboxIntegration(unittest.TestCase):
                 os.environ.clear()
                 os.environ.update(old_env)
 
-    def test_cli_exit_codes_and_roundtrip(self) -> None:
+    def test_cli_exit_codes_and_pty_tui_smoke(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
             home.mkdir()
-            env = self._env(home)
+            env = {**self._env(home), "TERM": "xterm-256color"}
             run = lambda *a: subprocess.run([sys.executable, "-m", "zxc_voice.cli", *a], env=env, capture_output=True, text=True)
 
             self.assertEqual(run("version").stdout.strip(), f"zxc.V0ice {VERSION}")
+            self.assertEqual(run("disclosure", "always").returncode, 0)
             self.assertEqual(run("axis", "irony", "85").returncode, 0)
             cfg = json.loads(run("json").stdout)
             self.assertEqual(cfg["axes"]["irony"], 85)
-            self.assertEqual(cfg["preset"], "custom")
+            self.assertEqual(cfg["disclosure"], "always")
+            self.assertEqual(run("preview", "--scenario", "ui_path").returncode, 0)
 
-            for bad in [("axis", "irony", "150"), ("set", "nope"), ("prompt", "nope"), ("clip", ""), ("inject", "nope"), ("ui-lang", "de")]:
+            for bad in [("axis", "irony", "150"), ("set", "nope"), ("prompt", "nope"), ("clip", ""), ("inject", "nope"), ("ui-lang", "de"), ("disclosure", "bad")]:
                 self.assertEqual(run(*bad).returncode, 1, f"expected fail for {bad}")
+
+            # Real PTY smoke test for curses TUI (zero replacement diamonds, clean quit)
+            master_fd, slave_fd = pty.openpty()
+            fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 90, 0, 0))
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "zxc_voice.cli", "tui"],
+                stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, env=env,
+            )
+            os.close(slave_fd)
+            buf = b""
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                r, _, _ = select.select([master_fd], [], [], 0.1)
+                if r:
+                    chunk = os.read(master_fd, 4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    if b"EQUALIZER" in buf:
+                        break
+            time.sleep(0.15)
+            os.write(master_fd, b"q")
+            wait_deadline = time.time() + 3.0
+            while proc.poll() is None and time.time() < wait_deadline:
+                r, _, _ = select.select([master_fd], [], [], 0.05)
+                if r:
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                        if chunk:
+                            buf += chunk
+                    except OSError:
+                        break
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+            os.close(master_fd)
+            text = buf.decode("utf-8", errors="replace")
+            self.assertEqual(proc.returncode, 0, text)
+            self.assertIn("EQUALIZER", text)
+            self.assertIn("[#.", text)  # clean ASCII slider bar rendered!
+            self.assertNotIn("\ufffd", text)  # zero replacement diamonds!
 
 
 if __name__ == "__main__":

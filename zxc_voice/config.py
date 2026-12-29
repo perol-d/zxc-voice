@@ -43,11 +43,15 @@ def get_backup_dir() -> Path:
 
 
 def atomic_write_text(path: Path, content: str) -> None:
-    """Atomically write UTF-8 text via temp file in same dir + fsync + os.replace."""
+    """Atomically write UTF-8 text via temp file in same dir + fsync + os.replace.
+
+    Refuses to target a raw symlink directly (callers must resolve valid HOME-internal
+    symlinks first via resolve_safe_target).
+    """
+    if path.is_symlink():
+        raise RuntimeError(f"Refusing to overwrite symlink directly: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    orig_mode = None
-    if path.exists():
-        orig_mode = path.stat().st_mode & 0o777
+    orig_mode = path.stat().st_mode & 0o777 if path.exists() else None
 
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
@@ -58,6 +62,8 @@ def atomic_write_text(path: Path, content: str) -> None:
             os.fsync(f.fileno())
         if orig_mode is not None:
             os.chmod(tmp_path, orig_mode)
+        if path.is_symlink():
+            raise RuntimeError(f"Target became a symlink during write: {path}")
         os.replace(tmp_path, path)
     except Exception:
         try:
@@ -83,7 +89,6 @@ def default_config() -> Dict[str, Any]:
 
 
 def _migrate_legacy(data: Dict[str, Any]) -> Dict[str, Any]:
-    """Convert v2.x ~/.config/perol/voice.json payload into v3 schema."""
     base = default_config()
     raw_mode = str(data.get("mode", "normal")).lower().strip()
     preset = raw_mode if raw_mode in PRESETS else "normal"
@@ -91,7 +96,7 @@ def _migrate_legacy(data: Dict[str, Any]) -> Dict[str, Any]:
     base["axes"] = dict(PRESETS[preset]["axes"])  # type: ignore[arg-type]
     if isinstance(data.get("user"), str) and data["user"].strip():
         base["user"] = data["user"].strip()
-    if isinstance(data.get("ui_lang"), str) and data["ui_lang"] in ("en", "ru"):
+    if data.get("ui_lang") in ("en", "ru"):
         base["ui_lang"] = data["ui_lang"]
     if isinstance(data.get("telemetry_layer_b"), bool):
         base["layer_b_english"] = data["telemetry_layer_b"]
@@ -126,7 +131,6 @@ def _validate_config(data: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(data.get("updated_at"), str):
         cfg["updated_at"] = data["updated_at"]
 
-    # Preserve unknown user-supplied keys for forward compatibility
     for k, v in data.items():
         if k not in cfg:
             cfg[k] = v
@@ -134,13 +138,11 @@ def _validate_config(data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def load_config(strict: bool = False) -> Dict[str, Any]:
-    """Load v3 config, falling back cleanly to legacy perol/voice.json migration."""
     cfg_file = get_config_file()
     source: Optional[Path] = None
     if cfg_file.is_file():
         source = cfg_file
     elif not os.environ.get("ZXC_VOICE_CONFIG") and LEGACY_CONFIG_PATH.is_file():
-        # Only auto-migrate legacy config when user did not point to a custom sandbox path
         if get_config_dir() == get_home() / ".config" / "zxc-voice":
             source = LEGACY_CONFIG_PATH
 
@@ -169,7 +171,6 @@ def load_config(strict: bool = False) -> Dict[str, Any]:
 
 
 def save_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """Validate and atomically write config JSON."""
     clean = _validate_config(cfg)
     clean["schema"] = 3
     clean["updated_at"] = dt.datetime.now().astimezone().isoformat()
@@ -180,16 +181,18 @@ def save_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
 def load_state() -> Dict[str, Any]:
     state_file = get_state_file()
     if not state_file.is_file():
-        return {"files": {}, "last_backup_batch": {}}
+        return {"files": {}, "backup_history": []}
     try:
         data = json.loads(state_file.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             data.setdefault("files", {})
-            data.setdefault("last_backup_batch", {})
+            if "backup_history" not in data:
+                legacy = data.pop("last_backup_batch", None)
+                data["backup_history"] = [legacy] if isinstance(legacy, dict) and legacy else []
             return data
     except (OSError, json.JSONDecodeError) as exc:
         sys.stderr.write(f"[WARN] Unreadable state file {state_file}: {exc}\n")
-    return {"files": {}, "last_backup_batch": {}}
+    return {"files": {}, "backup_history": []}
 
 
 def save_state(state: Dict[str, Any]) -> None:

@@ -65,11 +65,19 @@ const RULES: Record<keyof Axes, Record<"low" | "mid" | "high", string>> = {
   },
 };
 
+function expandHome(p: string): string {
+  if (p === "~") return os.homedir();
+  if (p.startsWith("~/") || p.startsWith("~\\")) return path.join(os.homedir(), p.slice(2));
+  return p;
+}
+
 function configPath(): string {
-  if (process.env.ZXC_VOICE_CONFIG) return process.env.ZXC_VOICE_CONFIG;
+  const envCfg = process.env.ZXC_VOICE_CONFIG?.trim();
+  if (envCfg) return path.resolve(expandHome(envCfg));
+  const envHome = process.env.ZXC_VOICE_HOME?.trim();
   const xdg = process.env.XDG_CONFIG_HOME?.trim();
-  const base = process.env.ZXC_VOICE_HOME?.trim() || (xdg ? path.join(xdg, "zxc-voice") : path.join(os.homedir(), ".config", "zxc-voice"));
-  return path.join(base, "config.json");
+  const base = envHome ? expandHome(envHome) : xdg ? path.join(expandHome(xdg), "zxc-voice") : path.join(os.homedir(), ".config", "zxc-voice");
+  return path.resolve(base, "config.json");
 }
 
 function band(v: number): "low" | "mid" | "high" {
@@ -94,15 +102,16 @@ function normAxes(raw?: Partial<Axes>): Axes {
 
 function compileSection(cfg: VoiceConfig, axesOverride?: Axes): string {
   const a = axesOverride ?? normAxes(cfg.axes);
-  const owner = cfg.user?.trim() || "User";
+  const owner = (cfg.user?.trim() || "User").replace(/[\r\n]+/g, " ").trim() || "User";
+  const disclosure = cfg.disclosure === "always" || cfg.disclosure === "off" ? cfg.disclosure : "on-demand";
   const ui = cfg.ui_lang === "ru"
     ? "Use Russian UI paths matching the user's OS (or English if the app itself is English-only)."
     : `English on ${owner}'s own devices (\`System Settings → General → Login Items & Extensions\`); for other people, match their OS language (usually Russian).`;
   const lines = [
     `## Voice & Telemetry (zxc.V0ice hot-swap [${(cfg.preset || "custom").toUpperCase()}])`,
-    ...(cfg.disclosure === "always"
+    ...(disclosure === "always"
       ? ["- **Line 1:** Always start with `[CONSULT: NONE]` or `[CONSULT: <models>]` (+ `[SKILL: <name>]` when used). Never fabricate."]
-      : cfg.disclosure === "off"
+      : disclosure === "off"
         ? []
         : ["- **Line 1:** Show `[CONSULT: <models>]` / `[SKILL: <name>]` ONLY when actually invoked (skip `[CONSULT: NONE]`). Never fabricate."]),
     `- **Chat (Layer A):** ${RULES.brevity[band(a.brevity)]} ${RULES.warmth[band(a.warmth)]} ${RULES.irony[band(a.irony)]} Zero slop («стоит отметить», «важно понимать», «по сути», «фактически»).`,
@@ -122,13 +131,15 @@ let sessionOverride: string | null = null; // "off" | preset name | null (follow
 
 function loadDiskConfig(): VoiceConfig {
   const fp = configPath();
+  let stMtime = -1;
   try {
-    const st = fs.statSync(fp);
-    if (st.mtimeMs !== cachedMtime) {
+    stMtime = fs.statSync(fp).mtimeMs;
+    if (stMtime !== cachedMtime) {
+      // Cache mtime before JSON.parse so malformed JSON won't re-parse on every turn until edited.
+      cachedMtime = stMtime;
       const parsed = JSON.parse(fs.readFileSync(fp, "utf8"));
-      if (parsed && typeof parsed === "object") {
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         cachedConfig = parsed as VoiceConfig;
-        cachedMtime = st.mtimeMs;
       }
     }
   } catch (err: any) {
@@ -140,18 +151,28 @@ function loadDiskConfig(): VoiceConfig {
   return cachedConfig;
 }
 
+function resolveAllPresets(cfg: VoiceConfig): Record<string, Axes> {
+  const map: Record<string, Axes> = Object.create(null);
+  for (const [k, v] of Object.entries(BUILTIN_PRESETS)) {
+    map[k] = v;
+  }
+  if (cfg.custom_presets && typeof cfg.custom_presets === "object" && !Array.isArray(cfg.custom_presets)) {
+    for (const [k, v] of Object.entries(cfg.custom_presets)) {
+      const clean = k.trim().toLowerCase();
+      if (!clean || clean === "__proto__" || clean === "constructor" || clean === "prototype") continue;
+      if (v && typeof v === "object") map[clean] = normAxes(v);
+    }
+  }
+  return map;
+}
+
 export default function zxcVoiceExtension(pi: any) {
   pi.registerCommand?.("voice", {
     description: "Hot-swap zxc.V0ice preset for next turn (/voice [status|normal|caveman|mentor|architect|<custom>|off|auto])",
     handler: async (args: string, ctx: any) => {
       const token = (args || "").trim().toLowerCase();
       const cfg = loadDiskConfig();
-      const allPresets: Record<string, Axes> = { ...BUILTIN_PRESETS };
-      if (cfg.custom_presets && typeof cfg.custom_presets === "object") {
-        for (const [k, v] of Object.entries(cfg.custom_presets)) {
-          allPresets[k.toLowerCase()] = normAxes(v);
-        }
-      }
+      const allPresets = resolveAllPresets(cfg);
       if (!token || token === "status") {
         const mode = sessionOverride ? `override:${sessionOverride}` : `disk:${cfg.preset || "custom"}`;
         ctx?.ui?.notify?.(`zxc.V0ice active=${mode} presets=${Object.keys(allPresets).join(",")}`, "info");
@@ -167,7 +188,7 @@ export default function zxcVoiceExtension(pi: any) {
         ctx?.ui?.notify?.(`zxc.V0ice synced to disk (${cfg.preset || "custom"})`, "info");
         return;
       }
-      if (allPresets[token]) {
+      if (Object.prototype.hasOwnProperty.call(allPresets, token)) {
         sessionOverride = token;
         ctx?.ui?.notify?.(`zxc.V0ice -> ${token.toUpperCase()} (next turn)`, "info");
         return;
@@ -183,14 +204,11 @@ export default function zxcVoiceExtension(pi: any) {
       return;
     }
     const cfg = loadDiskConfig();
-    let overrideAxes: Axes | undefined;
-    if (sessionOverride) {
-      if (BUILTIN_PRESETS[sessionOverride]) {
-        overrideAxes = BUILTIN_PRESETS[sessionOverride];
-      } else if (cfg.custom_presets?.[sessionOverride]) {
-        overrideAxes = normAxes(cfg.custom_presets[sessionOverride]);
-      }
-    }
+    const allPresets = resolveAllPresets(cfg);
+    const overrideAxes =
+      sessionOverride && Object.prototype.hasOwnProperty.call(allPresets, sessionOverride)
+        ? allPresets[sessionOverride]
+        : undefined;
     const instructions = compileSection(
       overrideAxes ? { ...cfg, preset: sessionOverride || cfg.preset } : cfg,
       overrideAxes,

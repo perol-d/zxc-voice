@@ -54,7 +54,7 @@ def install_pi_extension(home: Optional[Path] = None) -> List[str]:
             if dest.is_symlink() and dest.resolve() == src.resolve():
                 installed.append(f"{dest} (already linked)")
                 continue
-            dest.unlink()
+            dest.unlink(missing_ok=True)
         dest.symlink_to(src)
         installed.append(str(dest))
     return installed
@@ -210,10 +210,10 @@ def inject_all(
         is_hot_swap = channel.startswith("hot-swap")
         new_content = remove_managed_block(content) if is_hot_swap else replace_managed_block(content, block)
         if new_content == content:
-            if not is_hot_swap and str(resolved) not in file_ledger:
-                file_ledger[str(resolved)] = sha256_text(block)
-            elif is_hot_swap:
+            if is_hot_swap:
                 file_ledger.pop(str(resolved), None)
+            else:
+                file_ledger[str(resolved)] = sha256_text(block)
             report["unchanged"].append({"key": key, "path": str(resolved), "detail": "managed by hot-swap" if is_hot_swap else "up to date", "channel": channel})
             continue
 

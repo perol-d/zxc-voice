@@ -51,7 +51,7 @@ def atomic_write_text(path: Path, content: str) -> None:
     if path.is_symlink():
         raise RuntimeError(f"Refusing to overwrite symlink directly: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    orig_mode = path.stat().st_mode & 0o777 if path.exists() else None
+    orig_mode = path.lstat().st_mode & 0o777 if path.exists() else None
 
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
@@ -108,10 +108,14 @@ def _migrate_legacy(data: Dict[str, Any]) -> Dict[str, Any]:
     return base
 
 
+def _clean_user(value: object) -> str:
+    return " ".join(str(value).replace("\r", " ").replace("\n", " ").split())
+
+
 def _validate_config(data: Dict[str, Any]) -> Dict[str, Any]:
     cfg = default_config()
-    if isinstance(data.get("user"), str) and data["user"].strip():
-        cfg["user"] = data["user"].strip()
+    if isinstance(data.get("user"), str) and _clean_user(data["user"]):
+        cfg["user"] = _clean_user(data["user"])
 
     if data.get("ui_lang") in ("en", "ru"):
         cfg["ui_lang"] = data["ui_lang"]
@@ -178,11 +182,12 @@ def load_config(strict: bool = False) -> Dict[str, Any]:
 
 
 def effective_user(cfg: Dict[str, Any]) -> str:
-    env_user = os.environ.get("ZXC_VOICE_USER", "").strip()
+    env_user = _clean_user(os.environ.get("ZXC_VOICE_USER", ""))
     if env_user:
         return env_user
     user = cfg.get("user")
-    return user.strip() if isinstance(user, str) and user.strip() else "User"
+    cleaned = _clean_user(user) if isinstance(user, str) else ""
+    return cleaned or "User"
 
 
 def save_config(cfg: Dict[str, Any]) -> Dict[str, Any]:

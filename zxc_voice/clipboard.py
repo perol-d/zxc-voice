@@ -23,7 +23,8 @@ def copy_to_clipboard(text: str, timeout: int = 5) -> Tuple[bool, str]:
     if not cmd:
         return False, "No clipboard utility found (tried pbcopy, wl-copy, xclip, xsel, clip)"
     try:
-        subprocess.run(cmd, input=text.encode("utf-8"), check=True, timeout=timeout)
+        payload = text.encode("utf-16le") if sys.platform == "win32" else text.encode("utf-8")
+        subprocess.run(cmd, input=payload, check=True, timeout=timeout)
         return True, cmd[0]
     except subprocess.TimeoutExpired:
         return False, f"{cmd[0]} timed out after {timeout}s"

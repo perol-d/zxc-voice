@@ -225,7 +225,7 @@ def _tui_loop(stdscr: Any, cfg: Dict[str, Any], version: str) -> str:
         stdscr.refresh()
 
         ch = stdscr.getch()
-        if ch in (ord("q"), ord("Q"), 27):
+        if ch in (-1, ord("q"), ord("Q"), 27):
             return "quit"
         if ch in (curses.KEY_UP, ord("k"), ord("K")):
             selected = (selected - 1) % len(AXIS_KEYS)
@@ -310,5 +310,5 @@ def run_tui(cfg: Dict[str, Any], version: str) -> int:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         sys.stderr.write("[FAIL] TUI requires an interactive TTY. Use 'zxc.V0ice status' or 'axis <name> <0-100>'.\n")
         return 1
-    curses.wrapper(lambda stdscr: _tui_loop(stdscr, cfg, version))
+    curses.wrapper(lambda stdscr: _tui_loop(stdscr, dict(cfg), version))
     return 0

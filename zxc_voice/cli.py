@@ -171,6 +171,9 @@ def dispatch(args: List[str]) -> int:
                 return 1
             print(f"{c['ok']}[ OK ] DELETED CUSTOM PRESET -> {args[2].strip().upper()}{c['reset']}")
             return 0
+        if sub == "set" and (len(args) < 2 or not args[1].strip()):
+            print(f"{c['red']}[FAIL] Usage: zxc.V0ice set <preset> ({', '.join(presets_map.keys())}){c['reset']}")
+            return 1
         target_preset = sub if sub in PRESETS else (args[1].lower().strip() if len(args) > 1 and args[1].strip() else "")
         if target_preset not in presets_map:
             print(f"{c['red']}[FAIL] Invalid preset '{target_preset}'. Valid: {', '.join(presets_map.keys())}{c['reset']}")

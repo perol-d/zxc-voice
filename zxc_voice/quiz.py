@@ -86,7 +86,7 @@ def run_quiz(
     output_fn: Callable[[str], None] = print,
 ) -> Dict[str, object]:
     """Run interactive 6-round quiz, update & save config, return saved config."""
-    if input_fn is input and not sys.stdin.isatty():
+    if input_fn is input and (sys.stdin is None or not sys.stdin.isatty()):
         raise RuntimeError("Quiz requires an interactive TTY.")
 
     output_fn("zxc.V0ice // CALIBRATION QUIZ (6 quick A/B/C rounds, q to cancel)\n")
@@ -96,7 +96,10 @@ def run_quiz(
         for lbl, _, sample in options:
             output_fn(f"  [{lbl}] {sample}")
         while True:
-            raw = input_fn(f"  Choice for {axis_key} [A/B/C]: ").strip().upper()
+            try:
+                raw = input_fn(f"  Choice for {axis_key} [A/B/C]: ").strip().upper()
+            except EOFError:
+                raise KeyboardInterrupt("Quiz cancelled")
             if raw in ("Q", "QUIT", "EXIT"):
                 raise KeyboardInterrupt("Quiz cancelled")
             if raw in ("A", "B", "C"):

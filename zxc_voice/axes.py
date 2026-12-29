@@ -1,5 +1,6 @@
 """Orthogonal 0-100 style axes, presets, data-driven compiler, and multi-scenario previews."""
 
+import math
 from typing import Dict, List, Tuple
 
 AXIS_SPECS: List[Dict[str, str]] = [
@@ -86,8 +87,8 @@ GENERIC_SLOP_SAMPLE = (
 
 
 def clamp_axis(value: object, name: str = "axis") -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"Axis '{name}' must be a number between 0 and 100")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"Axis '{name}' must be a finite number between 0 and 100")
     ival = int(round(value))
     if ival < 0 or ival > 100:
         raise ValueError(f"Axis '{name}' must be between 0 and 100 (got {value})")
@@ -113,7 +114,7 @@ def normalize_axes(raw: object, fallback_preset: str = "normal") -> Dict[str, in
         return base
     for key in AXIS_KEYS:
         val = raw.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
             base[key] = max(0, min(100, int(round(val))))
     return base
 

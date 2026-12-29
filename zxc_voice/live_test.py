@@ -59,6 +59,8 @@ def discover_endpoint() -> Optional[Tuple[str, str, str]]:
     env_url = os.environ.get("ZXC_VOICE_TEST_URL", "").strip().rstrip("/")
     env_model = os.environ.get("ZXC_VOICE_TEST_MODEL", "").strip()
     if env_url:
+        if not env_url.startswith(("http://", "https://")):
+            return None
         if env_model:
             return ("custom", env_url, env_model)
         payload = _get_json(f"{env_url}/v1/models", timeout=3.0)
@@ -112,10 +114,12 @@ def call_chat_completion(
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         elapsed = time.monotonic() - t0
-        choices = data.get("choices") or []
-        if not choices:
-            return False, "empty choices in response", elapsed
-        msg = choices[0].get("message") or {}
+        choices = data.get("choices") if isinstance(data, dict) else None
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            return False, "empty or invalid choices in response", elapsed
+        msg = choices[0].get("message")
+        if not isinstance(msg, dict):
+            return False, "missing message in response", elapsed
         content = str(msg.get("content", "")).strip()
         if not content:
             return False, "empty assistant content", elapsed
@@ -146,7 +150,7 @@ def run_live_test(
 
     label, base_url, model = ep
     directive = compile_system_prompt(
-        cfg["axes"],
+        cfg.get("axes"),
         owner=effective_user(cfg),
         ui_lang=str(cfg.get("ui_lang", "en")),
         version=version,

@@ -36,7 +36,7 @@ class TestAxes(unittest.TestCase):
         self.assertEqual(clamp_axis(0, "brevity"), 0)
         self.assertEqual(clamp_axis(100, "brevity"), 100)
         self.assertEqual(clamp_axis(49.6, "brevity"), 50)
-        for bad in (-1, 101, True, "50"):
+        for bad in (-1, 101, True, "50", float("nan"), float("inf"), float("-inf")):
             with self.assertRaises(ValueError):
                 clamp_axis(bad, "brevity")
 
@@ -224,6 +224,12 @@ class TestSandboxIntegration(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     score_quiz_answers(["A", "B"])
 
+                # EOFError cancels cleanly instead of crashing
+                def raise_eof(_):
+                    raise EOFError()
+                with self.assertRaises(KeyboardInterrupt):
+                    run_quiz(load_config(), input_fn=raise_eof, output_fn=lambda _: None)
+
                 # Custom preset save / protect builtin / delete
                 with self.assertRaises(ValueError):
                     save_custom_preset(saved, "normal")
@@ -286,6 +292,12 @@ class TestSandboxIntegration(unittest.TestCase):
             res = run_live_test(load_config(), timeout=1.0)
             self.assertFalse(res["ok"])
             self.assertIn("error", res)
+
+            # Reject non-http(s) SSRF schemes like file://
+            os.environ["ZXC_VOICE_TEST_URL"] = "file:///etc/passwd"
+            os.environ["ZXC_VOICE_TEST_MODEL"] = "x"
+            res_ssrf = run_live_test({}, timeout=1.0)
+            self.assertFalse(res_ssrf["ok"])
         finally:
             os.environ.clear()
             os.environ.update(old_env)

@@ -112,9 +112,6 @@ def _validate_config(data: Dict[str, Any]) -> Dict[str, Any]:
     cfg = default_config()
     if isinstance(data.get("user"), str) and data["user"].strip():
         cfg["user"] = data["user"].strip()
-    env_user = os.environ.get("ZXC_VOICE_USER", "").strip()
-    if env_user:
-        cfg["user"] = env_user
 
     if data.get("ui_lang") in ("en", "ru"):
         cfg["ui_lang"] = data["ui_lang"]
@@ -178,6 +175,14 @@ def load_config(strict: bool = False) -> Dict[str, Any]:
     if raw.get("schema") != 3 and "axes" not in raw:
         return _validate_config(_migrate_legacy(raw))
     return _validate_config(raw)
+
+
+def effective_user(cfg: Dict[str, Any]) -> str:
+    env_user = os.environ.get("ZXC_VOICE_USER", "").strip()
+    if env_user:
+        return env_user
+    user = cfg.get("user")
+    return user.strip() if isinstance(user, str) and user.strip() else "User"
 
 
 def save_config(cfg: Dict[str, Any]) -> Dict[str, Any]:

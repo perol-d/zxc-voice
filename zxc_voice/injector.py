@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .axes import compile_markdown_block
-from .config import atomic_write_text, get_backup_dir, get_home, load_state, save_state
+from .config import atomic_write_text, effective_user, get_backup_dir, get_home, load_state, save_state
 
 TAG_PATTERN = re.compile(r"<!-- ZXC-VOICE-PROFILE:START -->.*?<!-- ZXC-VOICE-PROFILE:END -->", re.DOTALL)
 HEADER_PATTERN = re.compile(
@@ -77,7 +77,10 @@ def resolve_safe_target(fpath: Path, home: Optional[Path] = None) -> Tuple[Optio
         return None, f"unresolvable ({exc})"
     if not resolved.is_file():
         return None, "not a regular file"
-    if not resolved.is_relative_to(base):
+    try:
+        if not resolved.is_relative_to(base):
+            return None, f"outside HOME ({resolved})"
+    except ValueError:
         return None, f"outside HOME ({resolved})"
     return resolved, None
 
@@ -116,6 +119,15 @@ def _prune_backups(bdir: Path) -> None:
 def _extract_block(content: str) -> Optional[str]:
     m = TAG_PATTERN.search(content)
     return m.group(0) if m else None
+
+
+def remove_managed_block(content: str) -> str:
+    """Remove the managed zxc.V0ice block (used when Pi hot-swap extension owns the prompt)."""
+    if not TAG_PATTERN.search(content):
+        return content
+    cleaned = TAG_PATTERN.sub("", content, count=1)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return (cleaned + "\n") if cleaned else ""
 
 
 def replace_managed_block(content: str, block: str) -> str:
@@ -157,7 +169,7 @@ def inject_all(
     keys = list(targets.keys()) if norm == "all" else [norm]
     block = compile_markdown_block(
         cfg["axes"],
-        owner=cfg.get("user", "User"),
+        owner=effective_user(cfg),
         ui_lang=cfg.get("ui_lang", "en"),
         version=version,
         disclosure=cfg.get("disclosure", "on-demand"),
@@ -195,16 +207,19 @@ def inject_all(
             report["fail"].append({"key": key, "path": str(resolved), "detail": f"read error: {exc}", "channel": channel})
             continue
 
-        new_content = replace_managed_block(content, block)
+        is_hot_swap = channel.startswith("hot-swap")
+        new_content = remove_managed_block(content) if is_hot_swap else replace_managed_block(content, block)
         if new_content == content:
-            if str(resolved) not in file_ledger:
+            if not is_hot_swap and str(resolved) not in file_ledger:
                 file_ledger[str(resolved)] = sha256_text(block)
-            report["unchanged"].append({"key": key, "path": str(resolved), "detail": "up to date", "channel": channel})
+            elif is_hot_swap:
+                file_ledger.pop(str(resolved), None)
+            report["unchanged"].append({"key": key, "path": str(resolved), "detail": "managed by hot-swap" if is_hot_swap else "up to date", "channel": channel})
             continue
 
         existing_block = _extract_block(content)
         expected_sha = file_ledger.get(str(resolved))
-        if existing_block and expected_sha and sha256_text(existing_block) != expected_sha and not force:
+        if not is_hot_swap and existing_block and expected_sha and sha256_text(existing_block) != expected_sha and not force:
             diff = unified_diff_text(content, new_content, resolved) if show_diff else ""
             report["conflict"].append({
                 "key": key, "path": str(resolved),
@@ -224,11 +239,14 @@ def inject_all(
                 continue
             bak_path = _backup_file(resolved, home)
             atomic_write_text(resolved, new_content)
-            file_ledger[str(resolved)] = sha256_text(block)
+            if is_hot_swap:
+                file_ledger.pop(str(resolved), None)
+            else:
+                file_ledger[str(resolved)] = sha256_text(block)
             backup_batch[str(resolved)] = str(bak_path)
             report["updated"].append({
                 "key": key, "path": str(resolved), "detail": bak_path.name,
-                "channel": channel, "diff": diff,
+                "channel": "stripped static block (hot-swap active)" if is_hot_swap else channel, "diff": diff,
             })
         except OSError as exc:
             report["fail"].append({"key": key, "path": str(resolved), "detail": f"write error: {exc}", "channel": channel})

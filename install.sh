@@ -7,9 +7,10 @@ WRAPPER="$BIN_DIR/zxc.V0ice"
 
 mkdir -p "$BIN_DIR"
 
+REPO_DIR_Q="$(printf '%q' "$REPO_DIR")"
 cat > "$WRAPPER" <<EOF
 #!/usr/bin/env bash
-PYTHONPATH="$REPO_DIR\${PYTHONPATH:+:\$PYTHONPATH}" exec python3 -m zxc_voice.cli "\$@"
+PYTHONPATH=${REPO_DIR_Q}\${PYTHONPATH:+:\$PYTHONPATH} exec python3 -m zxc_voice.cli "\$@"
 EOF
 chmod +x "$WRAPPER"
 

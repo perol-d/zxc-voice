@@ -131,8 +131,11 @@ function loadDiskConfig(): VoiceConfig {
         cachedMtime = st.mtimeMs;
       }
     }
-  } catch {
-    // Missing or unreadable config: keep previous valid snapshot
+  } catch (err: any) {
+    if (err?.code === "ENOENT") {
+      cachedMtime = -1;
+      cachedConfig = { preset: "normal", axes: BUILTIN_PRESETS.normal };
+    }
   }
   return cachedConfig;
 }

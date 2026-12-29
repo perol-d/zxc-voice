@@ -241,6 +241,31 @@ class TestSandboxIntegration(unittest.TestCase):
                 # Idempotent second install
                 again = install_pi_extension(home)
                 self.assertTrue(all("already linked" in p for p in again))
+
+                # Hot-swap Pi strips static block from AGENTS.md (no double/contradicting prompt)
+                pi_agents = home / ".pi" / "agent" / "AGENTS.md"
+                pi_agents.write_text("# Pi\n\n<!-- ZXC-VOICE-PROFILE:START -->\nstale\n<!-- ZXC-VOICE-PROFILE:END -->\n", encoding="utf-8")
+                rep = inject_all(saved, target="pi", version=VERSION)
+                self.assertEqual(len(rep["updated"]), 1)
+                self.assertNotIn("ZXC-VOICE-PROFILE", pi_agents.read_text(encoding="utf-8"))
+                self.assertIn("# Pi", pi_agents.read_text(encoding="utf-8"))
+                # Rollback restores stripped block
+                rb = rollback_last()
+                self.assertEqual(len(rb["restored"]), 1)
+                self.assertIn("ZXC-VOICE-PROFILE:START", pi_agents.read_text(encoding="utf-8"))
+
+                # ZXC_VOICE_USER env override must not leak into saved config.json
+                saved["user"] = "RealOwner"
+                save_config(saved)
+                os.environ["ZXC_VOICE_USER"] = "TempEnv"
+                r = subprocess.run(
+                    [sys.executable, "-m", "zxc_voice.cli", "axis", "irony", "55"],
+                    env={**self._env(home), "ZXC_VOICE_USER": "TempEnv"},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                persisted = json.loads((home / ".config" / "zxc-voice" / "config.json").read_text(encoding="utf-8"))
+                self.assertEqual(persisted["user"], "RealOwner")
             finally:
                 os.environ.clear()
                 os.environ.update(old_env)

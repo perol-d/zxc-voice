@@ -8,6 +8,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 from .axes import compile_system_prompt
+from .config import effective_user
 
 DEFAULT_TEST_PROMPT = (
     "Ты починил битый импорт в config.py, убрал мёртвый fallback и прогнал 38/38 тестов. "
@@ -29,7 +30,8 @@ def _get_json(url: str, timeout: float = 2.0) -> Optional[Dict[str, Any]]:
     try:
         req = urllib.request.Request(url, method="GET")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return data if isinstance(data, dict) else None
     except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
         return None
 
@@ -145,7 +147,7 @@ def run_live_test(
     label, base_url, model = ep
     directive = compile_system_prompt(
         cfg["axes"],
-        owner=str(cfg.get("user", "User")),
+        owner=effective_user(cfg),
         ui_lang=str(cfg.get("ui_lang", "en")),
         version=version,
         disclosure=str(cfg.get("disclosure", "on-demand")),

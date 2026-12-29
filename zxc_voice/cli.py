@@ -20,6 +20,7 @@ from .clipboard import copy_to_clipboard
 from .config import (
     all_presets,
     delete_custom_preset,
+    effective_user,
     get_config_file,
     load_config,
     save_config,
@@ -62,7 +63,7 @@ def render_status(cfg: Dict[str, object]) -> None:
     axes: Dict[str, int] = cfg["axes"]  # type: ignore[assignment]
     preset = detect_matching_preset(axes, cfg.get("custom_presets")).upper()  # type: ignore[arg-type]
     print(f"{c['red']}┌──[ zxc.V0ice v{VERSION} // CROSS-AI EQUALIZER ]────────────────────┐{c['reset']}")
-    print(f"{c['border']}│{c['reset']} {c['white']}PRESET:{c['reset']}   {c['ok']}{c['bold']}{preset}{c['reset']}  {c['muted']}user={cfg.get('user')}  ui_lang={cfg.get('ui_lang')}{c['reset']}")
+    print(f"{c['border']}│{c['reset']} {c['white']}PRESET:{c['reset']}   {c['ok']}{c['bold']}{preset}{c['reset']}  {c['muted']}user={effective_user(cfg)}  ui_lang={cfg.get('ui_lang')}{c['reset']}")
     print(f"{c['border']}│{c['reset']} {c['muted']}────────────────────────────────────────────────────────────────{c['reset']}")
     for spec in AXIS_SPECS:
         k = spec["key"]
@@ -322,7 +323,7 @@ def dispatch(args: List[str]) -> int:
             return 1
         print(compile_system_prompt(
             axes,
-            owner=str(cfg.get("user", "User")),
+            owner=effective_user(cfg),
             ui_lang=str(cfg.get("ui_lang", "en")),
             version=VERSION,
             disclosure=str(cfg.get("disclosure", "on-demand")),
@@ -345,7 +346,7 @@ def dispatch(args: List[str]) -> int:
             return 1
         text = compile_system_prompt(
             axes,
-            owner=str(cfg.get("user", "User")),
+            owner=effective_user(cfg),
             ui_lang=str(cfg.get("ui_lang", "en")),
             version=VERSION,
             disclosure=str(cfg.get("disclosure", "on-demand")),

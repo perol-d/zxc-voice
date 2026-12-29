@@ -19,8 +19,9 @@ from .axes import (
     detect_matching_preset,
     render_preview_sample,
 )
-from .config import save_config
+from .config import all_presets, save_config
 from .injector import detect_target_statuses, inject_all
+from .live_test import run_live_test
 
 DISCLOSURE_MODES: Tuple[str, ...] = ("on-demand", "always", "off")
 
@@ -90,10 +91,12 @@ def _tui_loop(stdscr: Any, cfg: Dict[str, Any], version: str) -> str:
     saved_ui_lang = ui_lang
     saved_disclosure = disclosure
 
-    preset_names = list(PRESETS.keys())
+    presets_map = all_presets(cfg)
+    preset_names = list(presets_map.keys())
     selected = 0
     scenario_idx = 0  # "all" by default so screen fills with live comparisons
-    view_mode = "sample"  # "sample" | "compiled" | "diff" | "slop"
+    view_mode = "sample"  # "sample" | "compiled" | "diff" | "slop" | "live"
+    live_cache: List[str] = []
     target_statuses = detect_target_statuses()
     status_msg = "READY — adjust sliders, Enter to save & inject"
     status_attr = colors["muted"]
@@ -102,7 +105,7 @@ def _tui_loop(stdscr: Any, cfg: Dict[str, Any], version: str) -> str:
         stdscr.erase()
         max_y, max_x = stdscr.getmaxyx()
         inner_w = max(24, min(92, max_x - 4))
-        preset_label = detect_matching_preset(axes).upper()
+        preset_label = detect_matching_preset(axes, cfg.get("custom_presets")).upper()
         is_dirty = axes != saved_axes or ui_lang != saved_ui_lang or disclosure != saved_disclosure
         dirty_tag = " [MODIFIED *]" if is_dirty else ""
 
@@ -193,6 +196,15 @@ def _tui_loop(stdscr: Any, cfg: Dict[str, Any], version: str) -> str:
                         break
                     _safe_add(stdscr, y, 4, line, colors["text"])
                     y += 1
+        elif view_mode == "live":
+            _safe_add(stdscr, y, 1, "LIVE MODEL TEST  ([R] re-run, [V] sample)", colors["amber"])
+            y += 1
+            for line in live_cache:
+                if y >= body_limit:
+                    break
+                attr = colors["crimson"] if line.startswith("[FAIL]") else (colors["ok"] if line.startswith("[ OK ]") else colors["text"])
+                _safe_add(stdscr, y, 2, line, attr)
+                y += 1
         else:
             scen = SCENARIOS[scenario_idx]
             _safe_add(stdscr, y, 1, f"LIVE REPLY SAMPLES  [scenario: {scen.upper()}]  ([T] cycle, [G] vs slop)", colors["amber"])
@@ -208,7 +220,7 @@ def _tui_loop(stdscr: Any, cfg: Dict[str, Any], version: str) -> str:
         t_strip = " ".join(f"{k}:{'OK' if ok else '-'}" for k, ok in target_statuses)
         _safe_add(stdscr, max_y - 4, 1, f"TARGETS  {t_strip}", colors["muted"])
         _safe_add(stdscr, max_y - 3, 1, "[Up/Dn] Axis  [Lt/Rt] ±5  [+/-] ±10  [P] Preset  [T] Sample  [V] Rule", colors["muted"])
-        _safe_add(stdscr, max_y - 2, 1, "[G] vsSlop  [U] UI  [C] Badges  [D] Diff  [W] Save  [Enter] Apply  [Q] Quit", colors["muted"])
+        _safe_add(stdscr, max_y - 2, 1, "[G] vsSlop  [R] Live  [U] UI  [C] Badges  [D] Diff  [W] Save  [Enter] Apply  [Q] Quit", colors["muted"])
         _safe_add(stdscr, max_y - 1, 1, status_msg, status_attr)
         stdscr.refresh()
 
@@ -239,11 +251,26 @@ def _tui_loop(stdscr: Any, cfg: Dict[str, Any], version: str) -> str:
             axes[k] = min(100, axes[k] + 10)
             status_msg, status_attr = f"{k.upper()} -> {axes[k]} [{band(axes[k]).upper()}]", colors["text"]
         elif ch in (ord("p"), ord("P")):
-            cur = detect_matching_preset(axes)
+            cur = detect_matching_preset(axes, cfg.get("custom_presets"))
             nxt_idx = (preset_names.index(cur) + 1) % len(preset_names) if cur in preset_names else 0
             nxt = preset_names[nxt_idx]
-            axes = dict(PRESETS[nxt]["axes"])  # type: ignore[arg-type]
-            status_msg, status_attr = f"PRESET -> {nxt.upper()}: {PRESETS[nxt]['desc']}", colors["amber"]
+            axes = dict(presets_map[nxt])
+            desc = PRESETS[nxt]["desc"] if nxt in PRESETS else "custom preset"
+            status_msg, status_attr = f"PRESET -> {nxt.upper()}: {desc}", colors["amber"]
+        elif ch in (ord("r"), ord("R")):
+            _safe_add(stdscr, max_y - 1, 1, "RUNNING LIVE MODEL TEST... (up to 45s)       ", colors["amber"])
+            stdscr.refresh()
+            live_cfg = {**cfg, "axes": dict(axes), "ui_lang": ui_lang, "disclosure": disclosure}
+            res = run_live_test(live_cfg, version=version)
+            if res.get("ok"):
+                v = res["voiced"]
+                header_line = f"[ OK ] {res['endpoint']} ({res['model']}) in {v['elapsed_s']}s"
+                live_cache = [header_line, ""] + _wrap_lines(v["text"], inner_w - 4)
+                status_msg, status_attr = header_line, colors["ok"]
+            else:
+                live_cache = [f"[FAIL] {res.get('error', 'unknown error')}"]
+                status_msg, status_attr = "[FAIL] Live test failed (see pane)", colors["crimson"]
+            view_mode = "live"
         elif ch in (ord("t"), ord("T"), 9):
             scenario_idx = (scenario_idx + 1) % len(SCENARIOS)
             view_mode = "sample"
@@ -258,12 +285,12 @@ def _tui_loop(stdscr: Any, cfg: Dict[str, Any], version: str) -> str:
             disclosure = DISCLOSURE_MODES[(DISCLOSURE_MODES.index(disclosure) + 1) % len(DISCLOSURE_MODES)] if disclosure in DISCLOSURE_MODES else "on-demand"
             status_msg, status_attr = f"DISCLOSURE -> {disclosure.upper()}", colors["amber"]
         elif ch in (ord("w"), ord("W")):
-            cfg.update({"axes": dict(axes), "preset": detect_matching_preset(axes), "ui_lang": ui_lang, "disclosure": disclosure})
+            cfg.update({"axes": dict(axes), "preset": detect_matching_preset(axes, cfg.get("custom_presets")), "ui_lang": ui_lang, "disclosure": disclosure})
             save_config(cfg)
             saved_axes, saved_ui_lang, saved_disclosure = dict(axes), ui_lang, disclosure
             status_msg, status_attr = f"[ OK ] SAVED ({cfg['preset'].upper()})", colors["ok"]
         elif ch in (curses.KEY_ENTER, 10, 13, ord("s"), ord("S")):
-            cfg.update({"axes": dict(axes), "preset": detect_matching_preset(axes), "ui_lang": ui_lang, "disclosure": disclosure})
+            cfg.update({"axes": dict(axes), "preset": detect_matching_preset(axes, cfg.get("custom_presets")), "ui_lang": ui_lang, "disclosure": disclosure})
             save_config(cfg)
             saved_axes, saved_ui_lang, saved_disclosure = dict(axes), ui_lang, disclosure
             rep = inject_all(cfg, target="all", version=version)

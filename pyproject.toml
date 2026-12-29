@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zxc-voice"
-version = "3.1.0"
+version = "3.2.0"
 description = "Zero-dependency cross-AI voice & telemetry equalizer with 0-100 style sliders."
 readme = "README.md"
 license = {text = "MIT"}

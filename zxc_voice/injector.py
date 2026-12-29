@@ -23,15 +23,41 @@ MAX_BACKUP_FILES = 40
 
 def get_agent_targets(home: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
     base = (home or get_home()).resolve()
+    pi_ext = base / ".pi" / "agent" / "extensions" / "zxc-voice.ts"
+    pi_channel = "hot-swap (next turn)" if pi_ext.exists() else "static (new session)"
     return {
         "gemini": {"path": base / ".gemini" / "config" / "AGENTS.md", "channel": "static (new session)"},
         "codex": {"path": base / ".codex" / "AGENTS.md", "channel": "static (new session)"},
-        "pi": {"path": base / ".pi" / "agent" / "AGENTS.md", "channel": "static (new session)"},
+        "pi": {"path": base / ".pi" / "agent" / "AGENTS.md", "channel": pi_channel},
         "hermes": {"path": base / ".hermes" / "SOUL.md", "channel": "static (new session)"},
         "claude": {"path": base / ".claude" / "CLAUDE.md", "channel": "static (new session)"},
         "cursor": {"path": base / ".cursorrules", "channel": "static (new session)"},
         "warp": {"path": base / "AGENTS.md", "channel": "static (new session)"},
     }
+
+
+def install_pi_extension(home: Optional[Path] = None) -> List[str]:
+    """Install/symlink zxc-voice.ts hot-swap extension into Pi agent directories."""
+    base = (home or get_home()).resolve()
+    src = Path(__file__).resolve().parent.parent / "integrations" / "pi" / "zxc-voice.ts"
+    if not src.is_file():
+        raise FileNotFoundError(f"Pi extension source missing: {src}")
+
+    installed: List[str] = []
+    for rel in (".pi/agent/extensions", ".pi/agent-online/extensions"):
+        parent = base / rel
+        if rel == ".pi/agent-online/extensions" and not (base / ".pi" / "agent-online").is_dir():
+            continue
+        parent.mkdir(parents=True, exist_ok=True)
+        dest = parent / "zxc-voice.ts"
+        if dest.is_symlink() or dest.exists():
+            if dest.is_symlink() and dest.resolve() == src.resolve():
+                installed.append(f"{dest} (already linked)")
+                continue
+            dest.unlink()
+        dest.symlink_to(src)
+        installed.append(str(dest))
+    return installed
 
 
 TARGET_ALIASES = {"antigravity": "gemini", "grok": "warp"}

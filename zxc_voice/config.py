@@ -82,6 +82,7 @@ def default_config() -> Dict[str, Any]:
         "ui_lang": "en",
         "preset": "normal",
         "axes": dict(PRESETS["normal"]["axes"]),  # type: ignore[arg-type]
+        "custom_presets": {},
         "disclosure": "on-demand",
         "layer_b_english": True,
         "updated_at": dt.datetime.now().astimezone().isoformat(),
@@ -122,11 +123,20 @@ def _validate_config(data: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(data.get("layer_b_english"), bool):
         cfg["layer_b_english"] = data["layer_b_english"]
 
+    raw_custom = data.get("custom_presets")
+    custom_presets: Dict[str, Dict[str, int]] = {}
+    if isinstance(raw_custom, dict):
+        for name, p_axes in raw_custom.items():
+            clean_name = str(name).strip().lower()
+            if clean_name and clean_name not in PRESETS and isinstance(p_axes, dict):
+                custom_presets[clean_name] = normalize_axes(p_axes)
+    cfg["custom_presets"] = custom_presets
+
     raw_preset = str(data.get("preset", "normal")).lower().strip()
     fallback_preset = raw_preset if raw_preset in PRESETS else "normal"
     axes = normalize_axes(data.get("axes"), fallback_preset=fallback_preset)
     cfg["axes"] = axes
-    cfg["preset"] = detect_matching_preset(axes)
+    cfg["preset"] = detect_matching_preset(axes, custom_presets)
 
     if isinstance(data.get("updated_at"), str):
         cfg["updated_at"] = data["updated_at"]
@@ -197,3 +207,37 @@ def load_state() -> Dict[str, Any]:
 
 def save_state(state: Dict[str, Any]) -> None:
     atomic_write_text(get_state_file(), json.dumps(state, indent=2, ensure_ascii=False) + "\n")
+
+
+def all_presets(cfg: Dict[str, Any]) -> Dict[str, Dict[str, int]]:
+    merged: Dict[str, Dict[str, int]] = {k: dict(v["axes"]) for k, v in PRESETS.items()}  # type: ignore[arg-type]
+    for k, v in (cfg.get("custom_presets") or {}).items():
+        if isinstance(v, dict):
+            merged[k.lower()] = normalize_axes(v)
+    return merged
+
+
+def save_custom_preset(cfg: Dict[str, Any], name: str) -> Dict[str, Any]:
+    clean_name = name.strip().lower()
+    if not clean_name or not clean_name.replace("-", "").replace("_", "").isalnum():
+        raise ValueError(f"Invalid preset name '{name}'. Use letters, digits, '-' or '_'.")
+    if clean_name in PRESETS:
+        raise ValueError(f"Cannot overwrite built-in preset '{clean_name}'. Pick another name.")
+    custom = dict(cfg.get("custom_presets") or {})
+    custom[clean_name] = normalize_axes(cfg["axes"])
+    cfg["custom_presets"] = custom
+    cfg["preset"] = clean_name
+    return save_config(cfg)
+
+
+def delete_custom_preset(cfg: Dict[str, Any], name: str) -> Dict[str, Any]:
+    clean_name = name.strip().lower()
+    if clean_name in PRESETS:
+        raise ValueError(f"Cannot delete built-in preset '{clean_name}'.")
+    custom = dict(cfg.get("custom_presets") or {})
+    if clean_name not in custom:
+        raise ValueError(f"Custom preset '{clean_name}' not found.")
+    del custom[clean_name]
+    cfg["custom_presets"] = custom
+    cfg["preset"] = detect_matching_preset(cfg["axes"], custom)
+    return save_config(cfg)

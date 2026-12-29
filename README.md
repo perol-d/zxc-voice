@@ -39,19 +39,23 @@ Built-in presets: `normal`, `caveman`, `mentor`, `architect`.
 ```bash
 zxc.V0ice status | tui | json | version
 zxc.V0ice set <preset>
-zxc.V0ice preset [list|<name>]
+zxc.V0ice preset [list|<name>|save <name>|delete <name>]
 zxc.V0ice axis <name> <0-100>
+zxc.V0ice quiz [--inject]             # 6-round A/B/C calibration quiz
+zxc.V0ice live-test [prompt] [--ab]   # real local/gateway model check
+zxc.V0ice install-pi-ext              # hot-swap extension for Pi (/voice)
 zxc.V0ice toggle                      # normal <-> caveman
-zxc.V0ice preview [preset]
+zxc.V0ice preview [preset] [--scenario all|bugfix|decision|explain|ui_path]
 zxc.V0ice prompt [preset]
 zxc.V0ice clip [preset]               # pbcopy / wl-copy / xclip / xsel / clip
 zxc.V0ice inject [target] [--dry-run] [--diff] [--force]
-zxc.V0ice rollback                    # restore last inject batch
+zxc.V0ice rollback                    # restore last inject batch (10-batch stack)
 ```
 
 ## Channel Honesty
 
-All file-based targets (`AGENTS.md`, `SOUL.md`, `CLAUDE.md`, `.cursorrules`) are **static channels**: changes apply cleanly on the next new session.
+- **Pi (with `zxc.V0ice install-pi-ext`):** **hot-swap (next turn)** via `systemPromptOptions.sections["zxc-voice"]` (plus `/voice` inside Pi).
+- All other file-based targets (`AGENTS.md`, `SOUL.md`, `CLAUDE.md`, `.cursorrules`): **static channels** (apply on the next new session).
 
 ## Updating
 

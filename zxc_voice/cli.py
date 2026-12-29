@@ -17,8 +17,17 @@ from .axes import (
     render_preview_sample,
 )
 from .clipboard import copy_to_clipboard
-from .config import get_config_file, load_config, save_config
-from .injector import inject_all, rollback_last
+from .config import (
+    all_presets,
+    delete_custom_preset,
+    get_config_file,
+    load_config,
+    save_config,
+    save_custom_preset,
+)
+from .injector import inject_all, install_pi_extension, rollback_last
+from .live_test import DEFAULT_TEST_PROMPT, run_live_test
+from .quiz import run_quiz
 from .tui import run_tui
 
 
@@ -51,7 +60,7 @@ def _bar(val: int, width: int = 20) -> str:
 def render_status(cfg: Dict[str, object]) -> None:
     c = _palette()
     axes: Dict[str, int] = cfg["axes"]  # type: ignore[assignment]
-    preset = detect_matching_preset(axes).upper()
+    preset = detect_matching_preset(axes, cfg.get("custom_presets")).upper()  # type: ignore[arg-type]
     print(f"{c['red']}┌──[ zxc.V0ice v{VERSION} // CROSS-AI EQUALIZER ]────────────────────┐{c['reset']}")
     print(f"{c['border']}│{c['reset']} {c['white']}PRESET:{c['reset']}   {c['ok']}{c['bold']}{preset}{c['reset']}  {c['muted']}user={cfg.get('user')}  ui_lang={cfg.get('ui_lang')}{c['reset']}")
     print(f"{c['border']}│{c['reset']} {c['muted']}────────────────────────────────────────────────────────────────{c['reset']}")
@@ -69,9 +78,10 @@ def _resolve_axes_for_mode(cfg: Dict[str, object], mode: Optional[str]) -> Dict[
     if mode is None:
         return dict(cfg["axes"])  # type: ignore[arg-type]
     cleaned = mode.lower().strip()
-    if cleaned not in PRESETS:
-        raise ValueError(f"Unknown preset '{mode}'. Valid: {', '.join(PRESETS.keys())}")
-    return dict(PRESETS[cleaned]["axes"])  # type: ignore[arg-type]
+    presets_map = all_presets(cfg)
+    if cleaned not in presets_map:
+        raise ValueError(f"Unknown preset '{mode}'. Valid: {', '.join(presets_map.keys())}")
+    return dict(presets_map[cleaned])
 
 
 def _print_help() -> None:
@@ -83,7 +93,12 @@ Usage:
   zxc.V0ice tui                   Open interactive curses slider TUI
   zxc.V0ice status                Show active profile and axes
   zxc.V0ice set <preset>          Switch preset ({', '.join(PRESETS.keys())})
-  zxc.V0ice preset [list|<name>]  List presets or apply one
+  zxc.V0ice preset [list|<name>|save <name>|delete <name>]
+                                  List, apply, save, or delete built-in/custom presets
+  zxc.V0ice quiz [--inject]       6-round A/B/C calibration quiz -> 0-100 sliders
+  zxc.V0ice live-test [prompt] [--ab]
+                                  Test active directive on a live local/gateway model
+  zxc.V0ice install-pi-ext        Install hot-swap Pi extension (/voice, next-turn sync)
   zxc.V0ice toggle                Toggle between normal and caveman
   zxc.V0ice axis <name> <0-100>   Set one style axis ({', '.join(AXIS_KEYS)})
   zxc.V0ice user <name>           Set owner name used in UI-path/target rules
@@ -124,20 +139,84 @@ def dispatch(args: List[str]) -> int:
         return 0
 
     if sub in ("set", "preset") or sub in PRESETS:
+        cfg = load_config()
+        presets_map = all_presets(cfg)
         if sub == "preset" and (len(args) < 2 or args[1].lower() == "list"):
-            for name, spec in PRESETS.items():
-                axes_str = " ".join(f"{k}:{v}" for k, v in spec["axes"].items())  # type: ignore[union-attr]
-                print(f"{c['white']}{name:<10s}{c['reset']} {c['muted']}{spec['desc']}{c['reset']}\n           {c['gray']}{axes_str}{c['reset']}")
+            for name, p_axes in presets_map.items():
+                kind = "builtin" if name in PRESETS else "custom"
+                desc = PRESETS[name]["desc"] if name in PRESETS else "saved custom preset"
+                axes_str = " ".join(f"{k}:{v}" for k, v in p_axes.items())
+                print(f"{c['white']}{name:<12s}{c['reset']} [{kind}] {c['muted']}{desc}{c['reset']}\n             {c['gray']}{axes_str}{c['reset']}")
+            return 0
+        if sub == "preset" and args[1].lower() == "save":
+            if len(args) < 3 or not args[2].strip():
+                print(f"{c['red']}[FAIL] Usage: zxc.V0ice preset save <name>{c['reset']}")
+                return 1
+            try:
+                saved = save_custom_preset(cfg, args[2])
+            except ValueError as exc:
+                print(f"{c['red']}[FAIL] {exc}{c['reset']}")
+                return 1
+            print(f"{c['ok']}[ OK ] SAVED CUSTOM PRESET -> {saved['preset'].upper()}{c['reset']}")
+            return 0
+        if sub == "preset" and args[1].lower() in ("delete", "rm", "del"):
+            if len(args) < 3 or not args[2].strip():
+                print(f"{c['red']}[FAIL] Usage: zxc.V0ice preset delete <name>{c['reset']}")
+                return 1
+            try:
+                delete_custom_preset(cfg, args[2])
+            except ValueError as exc:
+                print(f"{c['red']}[FAIL] {exc}{c['reset']}")
+                return 1
+            print(f"{c['ok']}[ OK ] DELETED CUSTOM PRESET -> {args[2].strip().upper()}{c['reset']}")
             return 0
         target_preset = sub if sub in PRESETS else (args[1].lower().strip() if len(args) > 1 and args[1].strip() else "")
-        if target_preset not in PRESETS:
-            print(f"{c['red']}[FAIL] Invalid preset '{target_preset}'. Valid: {', '.join(PRESETS.keys())}{c['reset']}")
+        if target_preset not in presets_map:
+            print(f"{c['red']}[FAIL] Invalid preset '{target_preset}'. Valid: {', '.join(presets_map.keys())}{c['reset']}")
             return 1
-        cfg = load_config()
-        cfg["axes"] = dict(PRESETS[target_preset]["axes"])  # type: ignore[arg-type]
+        cfg["axes"] = dict(presets_map[target_preset])
         cfg["preset"] = target_preset
         save_config(cfg)
         print(f"{c['ok']}[ OK ] zxc.V0ice PRESET -> {target_preset.upper()}{c['reset']}")
+        return 0
+
+    if sub == "quiz":
+        do_inject = "--inject" in args[1:]
+        try:
+            saved = run_quiz(load_config())
+        except (KeyboardInterrupt, RuntimeError) as exc:
+            print(f"{c['amber']}[SKIP] {exc}{c['reset']}")
+            return 130 if isinstance(exc, KeyboardInterrupt) else 1
+        axes_str = " ".join(f"{k}:{v}" for k, v in saved["axes"].items())  # type: ignore[union-attr]
+        print(f"{c['ok']}[ OK ] CALIBRATED -> {saved['preset'].upper()} [{axes_str}]{c['reset']}")
+        if do_inject:
+            return dispatch(["inject", "all"])
+        print(f"{c['muted']}[INFO] Run 'zxc.V0ice inject all' to apply across agents.{c['reset']}")
+        return 0
+
+    if sub == "live-test":
+        rest = args[1:]
+        ab = "--ab" in rest
+        positional = [a for a in rest if a != "--ab"]
+        test_prompt = " ".join(positional).strip() or DEFAULT_TEST_PROMPT
+        res = run_live_test(load_config(), prompt=test_prompt, ab=ab, version=VERSION)
+        if not res.get("ok"):
+            print(f"{c['red']}[FAIL] {res.get('error', 'live test failed')}{c['reset']}")
+            return 1
+        v = res["voiced"]
+        print(f"{c['ok']}[ OK ] {res['endpoint']} ({res['model']}) // VOICED ({v['elapsed_s']}s){c['reset']}")
+        print(v["text"])
+        if ab and "baseline" in res:
+            b = res["baseline"]
+            print(f"\n{c['muted']}── BASELINE (no zxc.V0ice, {b['elapsed_s']}s) ──{c['reset']}")
+            print(b["text"] if b["ok"] else f"[FAIL] {b['text']}")
+        return 0
+
+    if sub == "install-pi-ext":
+        installed = install_pi_extension()
+        for item in installed:
+            print(f"{c['ok']}[ OK ] Pi hot-swap ext -> {item}{c['reset']}")
+        print(f"{c['muted']}[INFO] Inside Pi use: /voice status | /voice caveman | /voice off | /voice auto{c['reset']}")
         return 0
 
     if sub == "toggle":

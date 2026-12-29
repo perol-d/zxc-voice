@@ -23,8 +23,10 @@ from zxc_voice.axes import (
     detect_matching_preset,
     render_preview_sample,
 )
-from zxc_voice.config import atomic_write_text, load_config, save_config
-from zxc_voice.injector import inject_all, rollback_last
+from zxc_voice.config import atomic_write_text, delete_custom_preset, load_config, save_config, save_custom_preset
+from zxc_voice.injector import get_agent_targets, inject_all, install_pi_extension, rollback_last
+from zxc_voice.live_test import _pick_model, run_live_test
+from zxc_voice.quiz import run_quiz, score_quiz_answers
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -205,6 +207,57 @@ class TestSandboxIntegration(unittest.TestCase):
             self.assertIn("EQUALIZER", text)
             self.assertRegex(text, r"\[#+\.+\]")  # clean ASCII slider bar rendered!
             self.assertNotIn("\ufffd", text)  # zero replacement diamonds!
+
+    def test_custom_presets_quiz_and_pi_ext(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            (home / ".pi" / "agent").mkdir(parents=True)
+            (home / ".pi" / "agent-online").mkdir(parents=True)
+            old_env = os.environ.copy()
+            try:
+                os.environ.update(self._env(home))
+                # Quiz scoring & interactive mock
+                answers = iter(["C", "A", "A", "B", "C", "C"])
+                saved = run_quiz(load_config(), input_fn=lambda _: next(answers), output_fn=lambda _: None)
+                self.assertEqual(saved["axes"]["brevity"], 95)
+                self.assertEqual(saved["axes"]["warmth"], 15)
+                with self.assertRaises(ValueError):
+                    score_quiz_answers(["A", "B"])
+
+                # Custom preset save / protect builtin / delete
+                with self.assertRaises(ValueError):
+                    save_custom_preset(saved, "normal")
+                saved = save_custom_preset(saved, "hardcore")
+                self.assertIn("hardcore", saved["custom_presets"])
+                self.assertEqual(saved["preset"], "hardcore")
+                saved = delete_custom_preset(saved, "hardcore")
+                self.assertNotIn("hardcore", saved["custom_presets"])
+
+                # Pi extension install + hot-swap channel detection
+                self.assertEqual(get_agent_targets(home)["pi"]["channel"], "static (new session)")
+                installed = install_pi_extension(home)
+                self.assertEqual(len(installed), 2)
+                self.assertEqual(get_agent_targets(home)["pi"]["channel"], "hot-swap (next turn)")
+                # Idempotent second install
+                again = install_pi_extension(home)
+                self.assertTrue(all("already linked" in p for p in again))
+            finally:
+                os.environ.clear()
+                os.environ.update(old_env)
+
+    def test_live_test_model_picker_and_offline_error(self) -> None:
+        picked = _pick_model({"data": [{"id": "bge-m3:latest"}, {"id": "qwen4-unbound"}]})
+        self.assertEqual(picked, "qwen4-unbound")
+        old_env = os.environ.copy()
+        try:
+            os.environ["ZXC_VOICE_TEST_URL"] = "http://127.0.0.1:1"
+            os.environ.pop("ZXC_VOICE_TEST_MODEL", None)
+            res = run_live_test(load_config(), timeout=1.0)
+            self.assertFalse(res["ok"])
+            self.assertIn("error", res)
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ Tune 6 orthogonal `0–100` style axes once in your terminal and sync the compil
 ## Quick Start
 
 ```bash
-git clone <your-repo-url> ~/zxc-voice
+git clone https://github.com/perol-d/zxc-voice.git ~/zxc-voice
 cd ~/zxc-voice
 ./install.sh
 
